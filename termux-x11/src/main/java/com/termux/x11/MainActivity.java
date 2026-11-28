@@ -80,6 +80,36 @@ public class MainActivity extends AppCompatActivity {
     FrameLayout frm;
     private TouchInputHandler mInputHandler;
     protected ICmdEntryInterface service = null;
+    // All connection state is confined to the Activity main thread.
+    private IBinder connectionBinder;
+    private IBinder.DeathRecipient connectionDeath;
+    private boolean connectionActive = true, connectionBusy, connectionRetryPending, connectionDestroyed;
+    private final Runnable connectionRetry = () -> {
+        connectionRetryPending = false;
+        tryConnect();
+    };
+
+    private void cancelConnectionRetry() {
+        handler.removeCallbacks(connectionRetry);
+        connectionRetryPending = false;
+    }
+
+    private void scheduleConnectionRetry() {
+        if (!connectionActive || connectionRetryPending)
+            return;
+        connectionRetryPending = true;
+        handler.postDelayed(connectionRetry, 250);
+    }
+
+    private void clearConnectionService() {
+        if (connectionBinder != null && connectionDeath != null) {
+            try { connectionBinder.unlinkToDeath(connectionDeath, 0); }
+            catch (java.util.NoSuchElementException ignored) {}
+        }
+        connectionBinder = null;
+        connectionDeath = null;
+        service = null;
+    }
     public TermuxX11ExtraKeys mExtraKeys;
     private Notification mNotification;
     private final int mNotificationId = 7892;
@@ -252,6 +282,14 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        connectionActive = false;
+        connectionDestroyed = true;
+        cancelConnectionRetry();
+        clearConnectionService();
+        if (getLorieView().connected())
+            getLorieView().connect(-1);
+        if (instance == this)
+            instance = null;
         unregisterReceiver(receiver);
         super.onDestroy();
     }
@@ -505,66 +543,94 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void onReceiveConnection(Intent intent) {
+        if (!connectionActive || connectionDestroyed)
+            return; // Server broadcasts will resume discovery on the next onStart.
         Bundle bundle = intent == null ? null : intent.getBundleExtra(null);
         IBinder ibinder = bundle == null ? null : bundle.getBinder(null);
-        if (ibinder == null)
+        if (ibinder == null || !ibinder.isBinderAlive())
             return;
 
+        // Repeated broadcasts must not create another death recipient or retry chain.
+        if (ibinder.equals(connectionBinder)) {
+            if (connectionActive && !getLorieView().connected())
+                scheduleConnectionRetry();
+            return;
+        }
+        clearConnectionService();
+        connectionBinder = ibinder;
         service = ICmdEntryInterface.Stub.asInterface(ibinder);
+        connectionDeath = () -> handler.post(() -> {
+            if (!ibinder.equals(connectionBinder))
+                return; // A stale death callback cannot invalidate a newer connection.
+            clearConnectionService();
+            getLorieView().connect(-1);
+            if (connectionActive)
+                clientConnectedStateChanged();
+        });
         try {
-            service.asBinder().linkToDeath(() -> {
-                service = null;
+            ibinder.linkToDeath(connectionDeath, 0);
+        } catch (RemoteException e) {
+            clearConnectionService();
+            scheduleConnectionRetry();
+            return;
+        }
 
-                Log.v("Lorie", "Disconnected");
-                runOnUiThread(() -> { getLorieView().connect(-1); clientConnectedStateChanged();} );
-            }, 0);
-        } catch (RemoteException ignored) {}
-
+        if (intent != getIntent())
+            getIntent().putExtra(null, bundle);
+        // New server identity replaces the old socket, even if it has not hung up yet.
+        if (getLorieView().connected())
+            getLorieView().connect(-1);
         try {
-            if (service != null && service.asBinder().isBinderAlive()) {
-                Log.v("LorieBroadcastReceiver", "Extracting logcat fd.");
-                ParcelFileDescriptor logcatOutput = service.getLogcatOutput();
-                if (logcatOutput != null)
-                    getLorieView().startLogcat(logcatOutput.detachFd());
-
-                tryConnect();
-
-                if (intent != getIntent())
-                    getIntent().putExtra(null, bundle);
-            }
+            ParcelFileDescriptor logcatOutput = service.getLogcatOutput();
+            if (logcatOutput != null)
+                getLorieView().startLogcat(logcatOutput.detachFd());
         } catch (Exception e) {
-            Log.e("MainActivity", "Something went wrong while we were establishing connection", e);
+            Log.w("MainActivity", "Could not attach X11 diagnostic log", e);
+        }
+        if (connectionActive) {
+            cancelConnectionRetry();
+            tryConnect();
         }
     }
 
     boolean tryConnect() {
-        if (getLorieView().connected())
+        if (!connectionActive || connectionDestroyed || connectionBusy)
             return false;
-
-        if (service == null) {
-            boolean sent = getLorieView().requestConnection();
-            handler.postDelayed(this::tryConnect, 250);
+        if (getLorieView().connected()) {
+            cancelConnectionRetry();
+            return false;
+        }
+        if (connectionRetryPending)
             return true;
-        }
-
+        connectionBusy = true;
         try {
+            if (service == null) {
+                getLorieView().requestConnection();
+                scheduleConnectionRetry();
+                return true;
+            }
             ParcelFileDescriptor fd = service.getXConnection();
-            if (fd != null) {
-                Log.v("MainActivity", "Extracting X connection socket.");
-                getLorieView().connect(fd.detachFd());
-                finishStartupDraw();
-                getLorieView().triggerCallback();
-                clientConnectedStateChanged();
-                getLorieView().reloadPreferences(prefs);
-            } else
-                handler.postDelayed(this::tryConnect, 250);
+            if (fd == null) {
+                scheduleConnectionRetry();
+                return true;
+            }
+            Log.v("MainActivity", "Extracting X connection socket.");
+            getLorieView().connect(fd.detachFd());
+            finishStartupDraw();
+            getLorieView().triggerCallback();
+            clientConnectedStateChanged();
+            getLorieView().reloadPreferences(prefs);
+            if (!getLorieView().connected())
+                scheduleConnectionRetry();
+            return false;
         } catch (Exception e) {
-            Log.e("MainActivity", "Something went wrong while we were establishing connection", e);
-            service = null;
-
-            handler.postDelayed(this::tryConnect, 250);
+            Log.e("MainActivity", "X11 connection attempt failed", e);
+            clearConnectionService();
+            scheduleConnectionRetry();
+            return true;
+        } finally {
+            connectionBusy = false;
         }
-        return false;
     }
 
     void onPreferencesChanged(String key) {
@@ -606,6 +672,20 @@ public class MainActivity extends AppCompatActivity {
                 mNotification = buildNotification();
                 mNotificationManager.notify(mNotificationId, mNotification);
             }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        connectionActive = true;
+        tryConnect();
+    }
+
+    @Override
+    protected void onStop() {
+        connectionActive = false;
+        cancelConnectionRetry();
+        super.onStop();
     }
 
     @Override
@@ -964,6 +1044,8 @@ public class MainActivity extends AppCompatActivity {
     @SuppressWarnings("SameParameterValue")
     void clientConnectedStateChanged() {
         runOnUiThread(()-> {
+            if (connectionDestroyed)
+                return;
             boolean connected = getLorieView().connected();
             // Extra keys only if showAdditionalKbd (default OFF)
             setTerminalToolbarView();
