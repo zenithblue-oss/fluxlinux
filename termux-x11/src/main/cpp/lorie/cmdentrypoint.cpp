@@ -579,7 +579,7 @@ Java_com_termux_x11_CmdEntryPoint_listenForConnections(JNIEnv *env, jobject thiz
     }
 
     using Clock = std::chrono::steady_clock;
-    auto nextBroadcast = Clock::time_point::min();
+    auto nextBroadcast = (Clock::time_point::min)();
     unsigned suppressed = 0;
     unsigned transientErrors = 0;
     while(true) {
@@ -637,7 +637,7 @@ Java_com_termux_x11_CmdEntryPoint_listenForConnections(JNIEnv *env, jobject thiz
         nextBroadcast = now + std::chrono::milliseconds(250);
         // Do not emit one log per connection. Only record a storm summary,
         // at most once every 10 seconds, on a subsequent valid request.
-        static auto nextReport = Clock::time_point::min();
+        static auto nextReport = (Clock::time_point::min)();
         if (suppressed && now >= nextReport) {
             std::fprintf(stderr, "X11_BROADCAST_COALESCED count=%u\n", suppressed);
             suppressed = 0;
