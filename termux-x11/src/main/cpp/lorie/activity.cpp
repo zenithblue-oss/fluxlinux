@@ -180,16 +180,17 @@ LorieViewResources::~LorieViewResources() {
 
 int LorieViewResources::xcallback(int fd, int events) {
     if (events & (ALOOPER_EVENT_ERROR | ALOOPER_EVENT_HANGUP)) {
-        jobject instance = env->CallStaticObjectMethod(MainActivity.self, MainActivity.getInstance);
-        if (instance)
-            env->CallVoidMethod(instance, MainActivity.clientConnectedStateChanged);
-
         ALooper_removeFd(ALooper_forThread(), fd);
         close(connFd);
         connFd = -1;
         renderer.setSharedState(NULL);
         renderer.removeAllBuffers();
         log(DEBUG, "disconnected");
+        // Publish the disconnected state before notifying Java; the callback
+        // can synchronously query connected() and schedule the next attempt.
+        jobject instance = env->CallStaticObjectMethod(MainActivity.self, MainActivity.getInstance);
+        if (instance)
+            env->CallVoidMethod(instance, MainActivity.clientConnectedStateChanged);
         return 1;
     }
 
