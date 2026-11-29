@@ -16,7 +16,8 @@
 #include <sys/ioctl.h>
 #include <libgen.h>
 #include <cerrno>
-#include <chrono>
+#include <stdint.h>
+#include <time.h>
 #include <cstdio>
 extern "C" {
 #include <globals.h>
@@ -578,8 +579,15 @@ Java_com_termux_x11_CmdEntryPoint_listenForConnections(JNIEnv *env, jobject thiz
         return;
     }
 
-    using Clock = std::chrono::steady_clock;
-    auto nextBroadcast = (Clock::time_point::min)();
+    // Xlorie is linked with -nostdlib++; use the platform monotonic clock.
+    const auto monotonicNs = []() -> int64_t {
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+            return -1;
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    };
+    int64_t nextBroadcast = 0;
+    int64_t nextReport = 0;
     unsigned suppressed = 0;
     unsigned transientErrors = 0;
     while(true) {
@@ -602,14 +610,28 @@ Java_com_termux_x11_CmdEntryPoint_listenForConnections(JNIEnv *env, jobject thiz
         // fragmented or silent peers cannot block the listener indefinitely.
         char request[sizeof(MAGIC)];
         size_t received = 0;
-        const auto deadline = Clock::now() + std::chrono::milliseconds(100);
+        const int64_t start = monotonicNs();
+        if (start < 0) {
+            log(ERROR, "Monotonic clock failed; listener stopped");
+            close(client);
+            close(server_fd);
+            return;
+        }
+        const int64_t deadline = start + 100000000LL;
         while (received < sizeof(request)) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - Clock::now()).count();
+            const int64_t now = monotonicNs();
+            if (now < 0) {
+                log(ERROR, "Monotonic clock failed; listener stopped");
+                close(client);
+                close(server_fd);
+                return;
+            }
+            const int64_t remaining = deadline - now;
             if (remaining <= 0)
                 break;
             pollfd pfd = {client, POLLIN, 0};
-            const int ready = poll(&pfd, 1, static_cast<int>(remaining));
+            const int ready = poll(&pfd, 1,
+                static_cast<int>((remaining + 999999LL) / 1000000LL));
             if (ready < 0 && errno == EINTR)
                 continue;
             if (ready <= 0 || !(pfd.revents & POLLIN))
@@ -626,22 +648,25 @@ Java_com_termux_x11_CmdEntryPoint_listenForConnections(JNIEnv *env, jobject thiz
         if (received != sizeof(request) || memcmp(request, MAGIC, sizeof(request)))
             continue;
 
-        const auto now = Clock::now();
+        const int64_t now = monotonicNs();
+        if (now < 0) {
+            log(ERROR, "Monotonic clock failed; listener stopped");
+            close(server_fd);
+            return;
+        }
         if (now < nextBroadcast) {
-            // Log only the first suppression in each interval, with a longer
-            // reporting interval below to avoid turning a storm into log I/O.
+            // Count suppressed broadcasts without per-request log I/O.
             if (suppressed != ~0u)
                 ++suppressed;
             continue;
         }
-        nextBroadcast = now + std::chrono::milliseconds(250);
+        nextBroadcast = now + 250000000LL;
         // Do not emit one log per connection. Only record a storm summary,
         // at most once every 10 seconds, on a subsequent valid request.
-        static auto nextReport = (Clock::time_point::min)();
         if (suppressed && now >= nextReport) {
             std::fprintf(stderr, "X11_BROADCAST_COALESCED count=%u\n", suppressed);
             suppressed = 0;
-            nextReport = now + std::chrono::seconds(10);
+            nextReport = now + 10000000000LL;
         }
         env->CallVoidMethod(thiz, sendBroadcast);
     }
